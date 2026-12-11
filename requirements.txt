@@ -1,6 +1,6 @@
 feedparser==6.0.14
 httpx==0.28.1
 mcp==2.3.0
-pypdf==6.21.2
+pypdf==6.21.4
 scrapling[fetchers]==0.5
 tzdata==2026.5

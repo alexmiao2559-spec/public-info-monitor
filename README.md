@@ -25,13 +25,13 @@ python -B scripts/notify_bridge.py pending --data-dir monitor-data
 
 ## MCP
 
-在客户端中注册下列 stdio 命令。使用运行环境里的 Python，以及脚本和数据根目录的绝对路径。
+在客户端中注册下列 stdio 命令。使用运行环境里的 Python，并将脚本、配置文件和数据目录写成绝对路径。`--config` 指向操作者事先批准的来源清单，启动时读取，修改后重新启动。
 
 ~~~shell
-python -B scripts/mcp_server.py --data-root monitor-data
+python -B scripts/mcp_server.py --config local-config.json --data-root monitor-data
 ~~~
 
-`collect_once` 运行一次采集。`monitor_cycle` 按任务 ID 维护历史，持续监测须由调用方显式设置 `continuous_monitoring_requested`。`pending_notifications` 返回队列，`record_notification_outcome` 只记录处理结果。邮件、聊天推送和调度由调用方接入。
+`collect_once` 和 `monitor_cycle` 仅采集启动时指定的来源，调用方只能传任务参数。MCP 直连配置的 URL，拒绝 HTTP 重定向，每个响应上限为 10 MB，PDF 上限为 200 页。订阅地址变更时，由操作者核对终点并更新配置。持续监测须由调用方显式设置 `continuous_monitoring_requested`。`pending_notifications` 返回队列，`record_notification_outcome` 只记录处理结果。邮件、聊天推送和调度由调用方接入。
 
 ## 依赖
 

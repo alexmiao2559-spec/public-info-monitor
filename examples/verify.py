@@ -12,6 +12,8 @@ from threading import Thread
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -20,8 +22,19 @@ ENVIRONMENT = {"NO_PROXY": "127.0.0.1", "PYTHONIOENCODING": "utf-8"}
 
 class FeedHandler(BaseHTTPRequestHandler):
     message = "A fictional public garden opens on Friday."
+    requests = []
 
     def do_GET(self):
+        self.requests.append(self.path)
+        if self.path in {"/redirect-feed", "/redirect-page"}:
+            self.send_response(302)
+            self.send_header("Location", "/redirect-destination")
+            self.end_headers()
+            return
+        if self.path == "/garden.html":
+            page = b"<html><head><title>Garden entrance</title></head><main>The blue gate is open.</main></html>"
+            self.write_document(page, "text/html")
+            return
         feed = f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0"><channel>
 <title>Fictional Garden News</title><link>https://example.org/garden</link>
@@ -30,11 +43,14 @@ class FeedHandler(BaseHTTPRequestHandler):
 <guid>garden-opening</guid><pubDate>Tue, 01 Dec 2026 10:00:00 +0000</pubDate>
 <description>{self.message}</description></item>
 </channel></rss>""".encode()
+        self.write_document(feed, "application/rss+xml")
+
+    def write_document(self, body, content_type):
         self.send_response(200)
-        self.send_header("Content-Type", "application/rss+xml; charset=utf-8")
-        self.send_header("Content-Length", str(len(feed)))
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(feed)
+        self.wfile.write(body)
 
     def log_message(self, *_):
         pass
@@ -56,10 +72,13 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-async def verify_mcp(config, data_root):
+async def verify_mcp(config_file, data_root, rejected_url):
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-B", str(SCRIPTS / "mcp_server.py"), "--data-root", str(data_root)],
+        args=[
+            "-B", str(SCRIPTS / "mcp_server.py"), "--data-root", str(data_root),
+            "--config", str(config_file)
+        ],
         env=ENVIRONMENT
     )
     async with stdio_client(params) as (read_stream, write_stream):
@@ -68,13 +87,33 @@ async def verify_mcp(config, data_root):
             tools = await client.list_tools()
             expected = {"collect_once", "monitor_cycle", "pending_notifications", "record_notification_outcome"}
             check({tool.name for tool in tools.tools} == expected, "MCP tool list did not match")
+
+            for tool_name, bad_argument in (
+                ("collect_once", {"url": rejected_url}),
+                ("monitor_cycle", {"config": {"sources": [{"url": rejected_url}]}}),
+            ):
+                arguments = {"task_id": "rejected-example", **bad_argument}
+                if tool_name == "monitor_cycle":
+                    arguments["continuous_monitoring_requested"] = True
+                try:
+                    await client.call_tool(tool_name, arguments, read_timeout_seconds=15)
+                except MCPError as error:
+                    check(error.error.code == INVALID_PARAMS, "Expected unexpected arguments to be rejected")
+                else:
+                    raise AssertionError("MCP accepted caller-supplied collection source settings")
+
             result = await client.call_tool(
-                "collect_once", {"config": config, "task_id": "garden-example"}, read_timeout_seconds=15
+                "collect_once", {"task_id": "garden-example"}, read_timeout_seconds=15
             )
             check(not result.is_error, "MCP collection failed")
             saved_result = json.loads((data_root / "garden-example" / "result.json").read_text(encoding="utf-8"))
-            check(saved_result["counts"]["new"] == 1, "MCP failed to save the new item")
+            check(saved_result["counts"]["new"] == 2, "MCP failed to save the approved RSS and HTML items")
             check(saved_result["outbox_created"] == 0, "One-off MCP collection enqueued a notification")
+            blocked = [source for source in saved_result["sources"] if source["http_status"] == 302]
+            check(len(blocked) == 2 and all(source["status"] == "failed" for source in blocked),
+                  "MCP did not reject redirects for both RSS and HTML")
+            check("/unapproved" not in FeedHandler.requests and "/redirect-destination" not in FeedHandler.requests,
+                  "The monitor contacted a URL outside the approved configuration")
 
 
 def main():
@@ -103,8 +142,17 @@ def main():
             check(third["counts"]["changed"] == 1 and third["outbox_created"] == 1, "Expected a change candidate")
             events = invoke("notify_bridge.py", "pending", "--data-dir", data)["events"]
             check(len(events) == 1 and events[0]["status"] == "needs_review", "Expected a local review event")
-            asyncio.run(verify_mcp(config, root / "mcp"))
-            print("PASS: RSS baseline, deduplication, changed item, notification outbox, and MCP stdio collection.")
+
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            config["sources"].extend([
+                {"id": "garden-page", "category": "community", "kind": "html", "url": base_url + "/garden.html"},
+                {"id": "redirect-feed", "category": "community", "kind": "rss", "url": base_url + "/redirect-feed",
+                 "transport": "scrapling"},
+                {"id": "redirect-page", "category": "community", "kind": "html", "url": base_url + "/redirect-page"},
+            ])
+            config_file.write_text(json.dumps(config), encoding="utf-8")
+            asyncio.run(verify_mcp(config_file, root / "mcp", base_url + "/unapproved"))
+            print("PASS: CLI monitoring, MCP approved sources, caller-supplied source rejection, and redirect rejection.")
         finally:
             server.shutdown()
             thread.join()

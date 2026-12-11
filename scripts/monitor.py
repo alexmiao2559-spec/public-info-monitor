@@ -163,10 +163,12 @@ def validate_config(config):
     return config
 
 
-def download(source):
+def download(source, *, direct_http=False):
     import httpx
     max_bytes = int(source.get("max_bytes", 10_000_000))
-    if source.get("transport") == "scrapling":
+    if direct_http:
+        max_bytes = min(max_bytes, 10_000_000)
+    if source.get("transport") == "scrapling" and not direct_http:
         from scrapling.fetchers import Fetcher
         response = Fetcher.get(source["url"], timeout=float(source.get("timeout", 30)))
         if int(response.status) >= 400:
@@ -174,9 +176,12 @@ def download(source):
         if len(response.body) > max_bytes:
             raise CollectionFailure(f"Response exceeds max_bytes={max_bytes}", int(response.status))
         return response.body, str(response.url), response.headers.get("content-type", ""), int(response.status)
-    with httpx.Client(follow_redirects=True, timeout=float(source.get("timeout", 30)),
+    with httpx.Client(follow_redirects=not direct_http, trust_env=not direct_http,
+                      timeout=float(source.get("timeout", 30)),
                       headers={"User-Agent": "PublicInfoMonitor/1.0 (authorized information collection)"}) as client:
         with client.stream("GET", source["url"]) as response:
+            if direct_http and response.has_redirect_location:
+                raise CollectionFailure("Redirect rejected; the operator must configure the final URL.", response.status_code)
             response.raise_for_status()
             chunks, count = [], 0
             for chunk in response.iter_bytes():
@@ -199,15 +204,28 @@ def css_text(node, selector):
     return clean(" ".join(values))
 
 
-def fetch_records(source):
+def collection_transport(source, *, direct_http):
+    if direct_http:
+        return "httpx"
+    return "scrapling" if source["kind"] == "html" else source.get("transport", "httpx")
+
+
+def fetch_records(source, *, direct_http=False):
     kind, records = source["kind"], []
     limit = int(source.get("limit", 20))
+    transport = collection_transport(source, direct_http=direct_http)
     if kind == "html":
-        from scrapling.fetchers import Fetcher
-        page = Fetcher.get(source["url"], timeout=float(source.get("timeout", 30)))
-        if int(page.status) >= 400:
-            raise CollectionFailure(f"HTTP {page.status}", int(page.status))
-        evidence = {"transport": "scrapling", "http_status": int(page.status), "fetched_url": str(page.url)}
+        if direct_http:
+            from scrapling import Selector
+            content, final_url, content_type, status = download(source, direct_http=True)
+            page = Selector(content, url=final_url)
+            evidence = {"transport": transport, "http_status": status, "fetched_url": final_url, "content_type": content_type}
+        else:
+            from scrapling.fetchers import Fetcher
+            page = Fetcher.get(source["url"], timeout=float(source.get("timeout", 30)))
+            if int(page.status) >= 400:
+                raise CollectionFailure(f"HTTP {page.status}", int(page.status))
+            evidence = {"transport": transport, "http_status": int(page.status), "fetched_url": str(page.url)}
         nodes = page.css(source["item_selector"]) if source.get("item_selector") else [page]
         selectors = source.get("selectors", {})
         for node in list(nodes)[:limit]:
@@ -224,8 +242,8 @@ def fetch_records(source):
                     record[key] = css_text(node, selector) or None
             records.append(record)
     else:
-        content, final_url, content_type, status = download(source)
-        evidence = {"transport": source.get("transport", "httpx"), "http_status": status, "fetched_url": final_url, "content_type": content_type}
+        content, final_url, content_type, status = download(source, direct_http=direct_http)
+        evidence = {"transport": transport, "http_status": status, "fetched_url": final_url, "content_type": content_type}
         if kind == "rss":
             import feedparser
             feed = feedparser.parse(content)
@@ -261,7 +279,10 @@ def fetch_records(source):
             if not content.startswith(b"%PDF-"):
                 raise CollectionFailure("Response is not a PDF", status)
             reader = PdfReader(io.BytesIO(content))
-            if len(reader.pages) > int(source.get("max_pages", 200)):
+            max_pages = int(source.get("max_pages", 200))
+            if direct_http:
+                max_pages = min(max_pages, 200)
+            if len(reader.pages) > max_pages:
                 raise CollectionFailure("PDF page limit exceeded; specify a bounded document", status)
             text = "\n".join(page.extract_text() or "" for page in reader.pages)
             if not text.strip():
@@ -401,7 +422,7 @@ def report(result):
     return "\n".join(lines) + "\n"
 
 
-def run(config, data_dir, mode="once"):
+def run(config, data_dir, mode="once", *, direct_http=False):
     validate_config(config)
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -414,9 +435,9 @@ def run(config, data_dir, mode="once"):
         db.execute("INSERT INTO sources VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json", (source["id"], json.dumps(source, ensure_ascii=False)))
         baseline = mode == "monitor" and not db.execute("SELECT 1 FROM source_monitors WHERE source_id=?", (source["id"],)).fetchone()
         notify_initial = source.get("notify_initial", config.get("notify_initial", False))
-        summary = {"source": source["id"], "url": source["url"], "kind": source["kind"], "transport": "scrapling" if source["kind"] == "html" else source.get("transport", "httpx"), "http_status": None, "baseline_run": bool(baseline), "status": "success", "fetched": 0, "retained": 0, "filtered": 0, "failed_records": 0, "filter_reasons": {}}
+        summary = {"source": source["id"], "url": source["url"], "kind": source["kind"], "transport": collection_transport(source, direct_http=direct_http), "http_status": None, "baseline_run": bool(baseline), "status": "success", "fetched": 0, "retained": 0, "filtered": 0, "failed_records": 0, "filter_reasons": {}}
         try:
-            records = fetch_records(source)
+            records = fetch_records(source, direct_http=direct_http)
             summary["http_status"] = records[0].get("_fetch_evidence", {}).get("http_status") if records else None
             summary["fetched"] = len(records)
             for record in records:
