@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "id": "project-news",
+      "category": "project updates",
+      "kind": "rss",
+      "url": "https://example.org/feed.xml",
+      "limit": 10
+    }
+  ]
+}
