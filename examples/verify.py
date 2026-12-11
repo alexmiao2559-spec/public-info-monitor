@@ -32,7 +32,9 @@ class FeedHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == "/garden.html":
-            page = b"<html><head><title>Garden entrance</title></head><main>The blue gate is open.</main></html>"
+            page = (b"<html><head><title>Garden entrance</title></head>"
+                    b"<main>The <strong>blue</strong> gate is open."
+                    b"<a href='/garden/entrance'>Entrance</a></main></html>")
             self.write_document(page, "text/html")
             return
         feed = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -108,12 +110,20 @@ async def verify_mcp(config_file, data_root, rejected_url):
             check(not result.is_error, "MCP collection failed")
             saved_result = json.loads((data_root / "garden-example" / "result.json").read_text(encoding="utf-8"))
             check(saved_result["counts"]["new"] == 2, "MCP failed to save the approved RSS and HTML items")
+            check_html(saved_result, rejected_url.rsplit("/", 1)[0])
             check(saved_result["outbox_created"] == 0, "One-off MCP collection enqueued a notification")
             blocked = [source for source in saved_result["sources"] if source["http_status"] == 302]
             check(len(blocked) == 2 and all(source["status"] == "failed" for source in blocked),
                   "MCP did not reject redirects for both RSS and HTML")
             check("/unapproved" not in FeedHandler.requests and "/redirect-destination" not in FeedHandler.requests,
                   "The monitor contacted a URL outside the approved configuration")
+
+
+def check_html(result, base_url):
+    item = next(item for item in result["items"] if item["title"] == "Garden entrance")
+    check("The blue gate is open." in item["fact_excerpt"], "HTML selection did not retain nested text")
+    check(item["url"] == base_url + "/garden/entrance", "CSS attribute selection lost the relative link")
+    check(item["fetch_evidence"]["transport"] == "httpx", "Expected bounded HTTPX transport")
 
 
 def main():
@@ -144,8 +154,16 @@ def main():
             check(len(events) == 1 and events[0]["status"] == "needs_review", "Expected a local review event")
 
             base_url = f"http://127.0.0.1:{server.server_port}"
+            garden_page = {
+                "id": "garden-page", "category": "community", "kind": "html", "url": base_url + "/garden.html",
+                "transport": "scrapling",
+                "selectors": {"title": "title::text", "content": "main", "url": "a::attr(href)"},
+            }
+            config_file.write_text(json.dumps({"sources": [garden_page]}), encoding="utf-8")
+            cli_html = invoke("monitor.py", "run", "--config", config_file, "--data-dir", root / "cli-html")
+            check_html(cli_html, base_url)
             config["sources"].extend([
-                {"id": "garden-page", "category": "community", "kind": "html", "url": base_url + "/garden.html"},
+                garden_page,
                 {"id": "redirect-feed", "category": "community", "kind": "rss", "url": base_url + "/redirect-feed",
                  "transport": "scrapling"},
                 {"id": "redirect-page", "category": "community", "kind": "html", "url": base_url + "/redirect-page"},

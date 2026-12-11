@@ -35,4 +35,4 @@ python -B scripts/mcp_server.py --config local-config.json --data-root monitor-d
 
 ## 依赖
 
-使用 Feedparser 解析订阅、HTTPX 请求数据、Scrapling 解析静态网页、pypdf 读取 PDF、MCP Python SDK 连接客户端，并以 tzdata 支持 Windows 时区。依赖通过包管理器单独安装。
+使用 Feedparser 解析订阅、HTTPX 请求数据、Parsel 按 CSS 选择器解析静态网页、pypdf 读取 PDF、MCP Python SDK 连接客户端，并以 tzdata 支持 Windows 时区。依赖通过包管理器单独安装。旧配置中的 `"transport": "scrapling"` 仍可读取，更新后的实际请求由 HTTPX 发出，旧抓取器的网络指纹随之变化。

@@ -168,14 +168,6 @@ def download(source, *, direct_http=False):
     max_bytes = int(source.get("max_bytes", 10_000_000))
     if direct_http:
         max_bytes = min(max_bytes, 10_000_000)
-    if source.get("transport") == "scrapling" and not direct_http:
-        from scrapling.fetchers import Fetcher
-        response = Fetcher.get(source["url"], timeout=float(source.get("timeout", 30)))
-        if int(response.status) >= 400:
-            raise CollectionFailure(f"HTTP {response.status}", int(response.status))
-        if len(response.body) > max_bytes:
-            raise CollectionFailure(f"Response exceeds max_bytes={max_bytes}", int(response.status))
-        return response.body, str(response.url), response.headers.get("content-type", ""), int(response.status)
     with httpx.Client(follow_redirects=not direct_http, trust_env=not direct_http,
                       timeout=float(source.get("timeout", 30)),
                       headers={"User-Agent": "PublicInfoMonitor/1.0 (authorized information collection)"}) as client:
@@ -197,35 +189,24 @@ def css_text(node, selector):
         return ""
     values = []
     for item in node.css(selector):
-        if hasattr(item, "get_all_text"):
-            values.append(item.get_all_text(separator=" ", strip=True))
+        if isinstance(item.root, str):
+            values.append(item.get() or "")
         else:
-            values.append(str(item))
+            values.extend(item.xpath(".//text()").getall())
     return clean(" ".join(values))
-
-
-def collection_transport(source, *, direct_http):
-    if direct_http:
-        return "httpx"
-    return "scrapling" if source["kind"] == "html" else source.get("transport", "httpx")
 
 
 def fetch_records(source, *, direct_http=False):
     kind, records = source["kind"], []
     limit = int(source.get("limit", 20))
-    transport = collection_transport(source, direct_http=direct_http)
+    content, final_url, content_type, status = download(source, direct_http=direct_http)
+    evidence = {"transport": "httpx", "http_status": status, "fetched_url": final_url, "content_type": content_type}
     if kind == "html":
-        if direct_http:
-            from scrapling import Selector
-            content, final_url, content_type, status = download(source, direct_http=True)
-            page = Selector(content, url=final_url)
-            evidence = {"transport": transport, "http_status": status, "fetched_url": final_url, "content_type": content_type}
-        else:
-            from scrapling.fetchers import Fetcher
-            page = Fetcher.get(source["url"], timeout=float(source.get("timeout", 30)))
-            if int(page.status) >= 400:
-                raise CollectionFailure(f"HTTP {page.status}", int(page.status))
-            evidence = {"transport": transport, "http_status": int(page.status), "fetched_url": str(page.url)}
+        from parsel import Selector
+        from w3lib.encoding import html_to_unicode
+
+        _, html_text = html_to_unicode(content_type, content, url=final_url)
+        page = Selector(text=html_text, type="html", base_url=final_url, huge_tree=False)
         nodes = page.css(source["item_selector"]) if source.get("item_selector") else [page]
         selectors = source.get("selectors", {})
         for node in list(nodes)[:limit]:
@@ -242,8 +223,6 @@ def fetch_records(source, *, direct_http=False):
                     record[key] = css_text(node, selector) or None
             records.append(record)
     else:
-        content, final_url, content_type, status = download(source, direct_http=direct_http)
-        evidence = {"transport": transport, "http_status": status, "fetched_url": final_url, "content_type": content_type}
         if kind == "rss":
             import feedparser
             feed = feedparser.parse(content)
@@ -435,7 +414,7 @@ def run(config, data_dir, mode="once", *, direct_http=False):
         db.execute("INSERT INTO sources VALUES(?,?) ON CONFLICT(id) DO UPDATE SET config_json=excluded.config_json", (source["id"], json.dumps(source, ensure_ascii=False)))
         baseline = mode == "monitor" and not db.execute("SELECT 1 FROM source_monitors WHERE source_id=?", (source["id"],)).fetchone()
         notify_initial = source.get("notify_initial", config.get("notify_initial", False))
-        summary = {"source": source["id"], "url": source["url"], "kind": source["kind"], "transport": collection_transport(source, direct_http=direct_http), "http_status": None, "baseline_run": bool(baseline), "status": "success", "fetched": 0, "retained": 0, "filtered": 0, "failed_records": 0, "filter_reasons": {}}
+        summary = {"source": source["id"], "url": source["url"], "kind": source["kind"], "transport": "httpx", "http_status": None, "baseline_run": bool(baseline), "status": "success", "fetched": 0, "retained": 0, "filtered": 0, "failed_records": 0, "filter_reasons": {}}
         try:
             records = fetch_records(source, direct_http=direct_http)
             summary["http_status"] = records[0].get("_fetch_evidence", {}).get("http_status") if records else None
